@@ -1,142 +1,150 @@
+from pathlib import Path
 
+import matplotlib.pyplot as plt
+import pandas as pd
 import streamlit as st
 import torch
 import torch.nn as nn
-import pandas as pd
-import matplotlib.pyplot as plt
 from sentence_transformers import SentenceTransformer
 
 st.set_page_config(page_title="Urdu Podcast Emotion Trends", layout="wide")
 st.title("Urdu Podcast Emotion Trends")
-st.write("Upload a CSV with start_s and transcript or human_transcript.")
+st.write("Upload a CSV containing `start_s` and either `transcript` or `human_transcript`.")
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "models" / "emotion_mlp_12c_minilm.pt"
+ENCODER_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+EMOTION_LABELS = [
+    "sad", "happy", "disgust", "surprise", "fear", "anger",
+    "contempt", "sarcastic", "neutral", "excited", "sympathetic", "hopeful"
+]
+
 
 class EmotionMLP(nn.Module):
-    def __init__(self, inputSize=384, classCount=12):
+    def __init__(self, input_size=384, class_count=12):
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(inputSize, 128),
+            nn.Linear(input_size, 128),
             nn.ReLU(),
             nn.Dropout(0.25),
             nn.Linear(128, 64),
             nn.ReLU(),
             nn.Dropout(0.25),
-            nn.Linear(64, classCount)
+            nn.Linear(64, class_count),
         )
 
     def forward(self, values):
         return self.layers(values)
 
-emotionLabels = [
-    "sad", "happy", "disgust", "surprise", "fear", "anger",
-    "contempt", "sarcastic", "neutral", "excited", "sympathetic", "hopeful"
-]
 
 @st.cache_resource
-def loadModel():
-    encoder = SentenceTransformer(
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-        device="cpu"
-    )
+def load_model():
+    if not MODEL_PATH.is_file():
+        raise FileNotFoundError(
+            f"Model file not found: {MODEL_PATH}. "
+            "Upload models/emotion_mlp_12c_minilm.pt to the GitHub repository."
+        )
+
+    encoder = SentenceTransformer(ENCODER_NAME, device="cpu")
     model = EmotionMLP()
-    model.load_state_dict(
-        torch.load("models/emotion_mlp_12c_minilm.pt", map_location="cpu")
+    state_dict = torch.load(
+        MODEL_PATH, map_location="cpu", weights_only=True
     )
+    model.load_state_dict(state_dict)
     model.eval()
     return encoder, model
 
-uploadedFile = st.file_uploader("Upload episode CSV", type=["csv"])
 
-if uploadedFile is not None:
-    dataFrame = pd.read_csv(uploadedFile)
+uploaded_file = st.file_uploader("Upload episode CSV", type=["csv"])
 
-    if dataFrame.empty:
+if uploaded_file is not None:
+    try:
+        data = pd.read_csv(uploaded_file)
+    except Exception as exc:
+        st.error(f"Could not read the CSV file: {exc}")
+        st.stop()
+
+    if data.empty:
         st.error("The uploaded CSV contains no clips.")
         st.stop()
 
-    if "human_transcript" in dataFrame.columns:
-        textCol = "human_transcript"
-    elif "transcript" in dataFrame.columns:
-        textCol = "transcript"
+    if "start_s" not in data.columns:
+        st.error("Missing required column: start_s")
+        st.stop()
+
+    if "human_transcript" in data.columns:
+        text_column = "human_transcript"
+    elif "transcript" in data.columns:
+        text_column = "transcript"
     else:
-        textCol = None
-
-    missingCols = []
-    if "start_s" not in dataFrame.columns:
-        missingCols.append("start_s")
-    if textCol is None:
-        missingCols.append("transcript or human_transcript")
-
-    if missingCols:
-        st.error("Missing required column(s): " + ", ".join(missingCols))
+        st.error("Missing required column: transcript or human_transcript")
         st.stop()
 
-    dataFrame["start_s"] = pd.to_numeric(
-        dataFrame["start_s"], errors="coerce"
-    )
-    if dataFrame["start_s"].isna().any():
-        st.error("The start_s column must contain valid numbers.")
-        st.stop()
-    if (dataFrame["start_s"] < 0).any():
-        st.error("The start_s values cannot be negative.")
+    data["start_s"] = pd.to_numeric(data["start_s"], errors="coerce")
+    if data["start_s"].isna().any() or (data["start_s"] < 0).any():
+        st.error("The start_s column must contain valid non-negative numbers.")
         st.stop()
 
-    textList = dataFrame[textCol].fillna("").astype(str).tolist()
-    if not any(text.strip() for text in textList):
-        st.error("The transcript column does not contain any usable text.")
+    texts = data[text_column].fillna("").astype(str).tolist()
+    if not any(text.strip() for text in texts):
+        st.error("The transcript column does not contain usable text.")
         st.stop()
 
-    st.success(str(len(dataFrame)) + " clips loaded.")
-    encoder, model = loadModel()
+    try:
+        encoder, model = load_model()
+    except Exception as exc:
+        st.error(f"Could not load the model: {exc}")
+        st.stop()
 
-    progressBar = st.progress(0, text="Encoding text...")
+    progress = st.progress(0, text="Encoding transcript text...")
     vectors = encoder.encode(
-        textList,
-        batch_size=64,
+        texts,
+        batch_size=32,
         show_progress_bar=False,
-        convert_to_numpy=True
+        convert_to_numpy=True,
+        normalize_embeddings=False,
     )
-    progressBar.progress(65, text="Predicting emotions...")
+    progress.progress(70, text="Predicting emotions...")
 
-    with torch.no_grad():
-        logits = model(torch.tensor(vectors, dtype=torch.float32)).numpy()
+    with torch.inference_mode():
+        features = torch.as_tensor(vectors, dtype=torch.float32)
+        logits = model(features)
+        predicted_ids = logits.argmax(dim=1).cpu().numpy()
 
-    predictedIds = logits.argmax(axis=1)
-    outputFrame = dataFrame.copy()
-    outputFrame["pred_emotion"] = [
-        emotionLabels[index] for index in predictedIds
-    ]
-    progressBar.progress(100, text="Complete")
+    output = data.copy()
+    output["pred_emotion"] = [EMOTION_LABELS[int(i)] for i in predicted_ids]
+    progress.progress(100, text="Complete")
 
+    st.success(f"Successfully processed {len(output)} clips.")
     st.subheader("Emotion prediction for each clip")
-    st.dataframe(outputFrame[["start_s", textCol, "pred_emotion"]])
+    st.dataframe(output[["start_s", text_column, "pred_emotion"]], use_container_width=True)
 
     st.download_button(
         "Download predictions CSV",
-        outputFrame.to_csv(index=False).encode("utf-8"),
+        output.to_csv(index=False).encode("utf-8"),
         "emotion_predictions.csv",
-        "text/csv"
+        "text/csv",
     )
 
-    outputFrame["bin5"] = (outputFrame["start_s"] // 300).astype(int)
-    trendFrame = outputFrame.groupby(
-        ["bin5", "pred_emotion"]
-    ).size().unstack(fill_value=0)
-    trendFrame = trendFrame.div(trendFrame.sum(axis=1), axis=0)
+    output["bin5"] = (output["start_s"] // 300).astype(int)
+    trend = output.groupby(["bin5", "pred_emotion"]).size().unstack(fill_value=0)
+    trend = trend.div(trend.sum(axis=1), axis=0)
 
     st.subheader("Emotion trend (5-minute bins)")
-    trendFig, trendAx = plt.subplots(figsize=(10, 4))
-    trendFrame.plot(ax=trendAx, marker="o")
-    trendAx.set_xlabel("5-minute bin")
-    trendAx.set_ylabel("Share of clips")
-    st.pyplot(trendFig)
+    trend_fig, trend_ax = plt.subplots(figsize=(10, 4))
+    trend.plot(ax=trend_ax, marker="o")
+    trend_ax.set_xlabel("5-minute bin from episode start")
+    trend_ax.set_ylabel("Share of clips")
+    trend_ax.set_ylim(0, 1)
+    st.pyplot(trend_fig)
+    plt.close(trend_fig)
 
     st.subheader("Per-clip emotion timeline")
-    timelineFig, timelineAx = plt.subplots(figsize=(10, 3))
-    timelineAx.scatter(
-        outputFrame["start_s"] / 60,
-        outputFrame["pred_emotion"],
-        s=18
-    )
-    timelineAx.set_xlabel("Minutes from episode start")
-    timelineAx.set_ylabel("Predicted emotion")
-    st.pyplot(timelineFig)
+    timeline_fig, timeline_ax = plt.subplots(figsize=(10, 3))
+    timeline_ax.scatter(output["start_s"] / 60, output["pred_emotion"], s=18)
+    timeline_ax.set_xlabel("Minutes from episode start")
+    timeline_ax.set_ylabel("Predicted emotion")
+    st.pyplot(timeline_fig)
+    plt.close(timeline_fig)
+
